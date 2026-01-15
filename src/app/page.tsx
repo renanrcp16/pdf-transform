@@ -1,5 +1,20 @@
 "use client";
 
+/**
+ * PDF Transform - Single Page UI
+ *
+ * This file intentionally keeps all UI in one place (tool-style),
+ * while all heavy PDF logic lives in src/lib/pdf/operations.ts.
+ *
+ * Modes implemented:
+ * - merge: merge multiple PDFs into one
+ * - removePages: remove pages from one or many PDFs
+ * - split: split ONE PDF into many PDFs (each page OR groups)
+ * - extract: extract (keep) selected pages from ONE PDF into a new PDF
+ * - rotate: rotate pages in one or many PDFs
+ * - reorder: reorder pages in ONE PDF using a full page order list
+ */
+
 import { useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 
@@ -12,33 +27,34 @@ import type {
 } from "@/lib/pdf/types";
 import { ACCEPTED_MIMES, MAX_FILES, MAX_SIZE_PER_FILE } from "@/lib/pdf/types";
 import {
-  buildOutputName,
   downloadBytes,
   humanFileSize,
   makeId,
+  parsePageOrder,
   parsePageRanges,
+  parseSplitGroups,
 } from "@/lib/pdf/utils";
-import { mergePdfs, removePagesFromPdf } from "@/lib/pdf/operations";
+import {
+  extractPagesFromPdf,
+  mergePdfs,
+  removePagesFromPdf,
+  reorderPagesInPdf,
+  rotatePagesInPdf,
+  splitPdfByGroups,
+  splitPdfEachPage,
+} from "@/lib/pdf/operations";
 
-/**
- * Single-page PDF Transform.
- *
- * Features:
- * - Merge PDFs (in chosen order)
- * - Remove specific pages (range input like "1,3,10-12")
- *
- * Notes:
- * - Everything runs in the browser (client-side).
- * - For large PDFs, memory usage can grow quickly.
- */
 export default function Home() {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  // ---------------------------
+  // Core UI state
+  // ---------------------------
   const [mode, setMode] = useState<Mode>("merge");
   const [items, setItems] = useState<SelectedPdf[]>([]);
-  const [pageRanges, setPageRanges] = useState("1"); // default placeholder
   const [error, setError] = useState<string | null>(null);
 
+  // "busy" + progress are used for all operations
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<ProgressState>({
     done: 0,
@@ -48,19 +64,72 @@ export default function Home() {
     undefined
   );
 
+  // Outputs are always a list; if more than 1, we allow ZIP download.
   const [outputs, setOutputs] = useState<ProcessedItem[]>([]);
 
-  const canMerge = mode === "merge" && items.length >= 2;
-  const canRemovePages = mode === "removePages" && items.length >= 1;
+  // ---------------------------
+  // Mode-specific configuration
+  // ---------------------------
 
+  // Remove pages
+  const [removeRanges, setRemoveRanges] = useState("1");
+
+  // Split
+  const [splitMode, setSplitMode] = useState<"each" | "groups">("each");
+  const [splitGroups, setSplitGroups] = useState("1-3,4-6");
+
+  // Extract pages
+  const [extractRanges, setExtractRanges] = useState("1");
+
+  // Rotate pages
+  const [rotateAngle, setRotateAngle] = useState<90 | 180 | 270>(90);
+  // Empty => rotate ALL pages
+  const [rotateRanges, setRotateRanges] = useState("");
+
+  // Reorder pages
+  const [reorderInput, setReorderInput] = useState("1,2,3");
+
+  // ---------------------------
+  // Derived values
+  // ---------------------------
   const totalSize = useMemo(
     () => items.reduce((sum, it) => sum + it.file.size, 0),
     [items]
   );
 
+  // Basic capability guards (keep UX predictable)
+  const canMerge = mode === "merge" && items.length >= 2;
+  const canRemovePages = mode === "removePages" && items.length >= 1;
+
+  // These are intentionally "one-input" operations to keep UI simple:
+  const canSplit = mode === "split" && items.length === 1;
+  const canExtract = mode === "extract" && items.length === 1;
+  const canReorder = mode === "reorder" && items.length === 1;
+
+  // Rotating can be done in batch.
+  const canRotate = mode === "rotate" && items.length >= 1;
+
+  const primaryDisabled =
+    busy ||
+    (mode === "merge"
+      ? !canMerge
+      : mode === "removePages"
+      ? !canRemovePages
+      : mode === "split"
+      ? !canSplit
+      : mode === "extract"
+      ? !canExtract
+      : mode === "rotate"
+      ? !canRotate
+      : !canReorder);
+
+  // ---------------------------
+  // Helpers
+  // ---------------------------
+
   /**
-   * Reset outputs and errors whenever inputs change.
-   * This matches the "tool-like" UX where results should reflect current selection.
+   * Reset outputs and error whenever inputs/config change.
+   * Tool-like UX: results should reflect current selection/settings.
    */
   function resetResultState() {
     setOutputs([]);
@@ -68,7 +137,7 @@ export default function Home() {
   }
 
   /**
-   * Validate + merge new files into current selection.
+   * Validate and add files to the current selection.
    */
   function normalizeFileList(list: FileList | File[]) {
     resetResultState();
@@ -81,7 +150,7 @@ export default function Home() {
       return;
     }
 
-    // Validate types
+    // Validate PDF mime types
     const invalidType = arr.find(
       (f) => !ACCEPTED_MIMES.includes(f.type as any)
     );
@@ -92,7 +161,7 @@ export default function Home() {
       return;
     }
 
-    // Validate size per file
+    // Validate max size per file
     const tooBig = arr.find((f) => f.size > MAX_SIZE_PER_FILE);
     if (tooBig) {
       setError(
@@ -114,6 +183,7 @@ export default function Home() {
   function onPickFiles(e: React.ChangeEvent<HTMLInputElement>) {
     if (!e.target.files) return;
     normalizeFileList(e.target.files);
+    // Allow picking same files again if user wants.
     e.target.value = "";
   }
 
@@ -157,8 +227,32 @@ export default function Home() {
   }
 
   /**
-   * Action: Merge PDFs.
+   * Download:
+   * - Single output => direct download
+   * - Multiple outputs => generate ZIP
    */
+  async function downloadAllOutputs() {
+    if (outputs.length === 0) return;
+
+    if (outputs.length === 1) {
+      const one = outputs[0];
+      downloadBytes(one.bytes, one.name, one.mime);
+      return;
+    }
+
+    const zip = new JSZip();
+    for (const o of outputs) {
+      zip.file(o.name, o.bytes);
+    }
+
+    const zipped = await zip.generateAsync({ type: "uint8array" });
+    downloadBytes(zipped, "pdf-transform-results.zip", "application/zip");
+  }
+
+  // ---------------------------
+  // Actions (one per mode)
+  // ---------------------------
+
   async function runMerge() {
     resetResultState();
     setBusy(true);
@@ -182,13 +276,6 @@ export default function Home() {
     }
   }
 
-  /**
-   * Action: Remove specific pages from one or many PDFs.
-   *
-   * Behavior:
-   * - If user selected 1 PDF -> output 1 PDF
-   * - If user selected multiple PDFs -> output multiple PDFs + allow ZIP download
-   */
   async function runRemovePages() {
     resetResultState();
     setBusy(true);
@@ -196,7 +283,7 @@ export default function Home() {
     setProgressLabel(undefined);
 
     try {
-      const pagesToRemove = parsePageRanges(pageRanges);
+      const pagesToRemove = parsePageRanges(removeRanges);
 
       if (pagesToRemove.size === 0) {
         throw new Error("Please enter at least one page number to remove.");
@@ -228,41 +315,189 @@ export default function Home() {
     }
   }
 
-  /**
-   * Download:
-   * - If a single output exists -> download the PDF directly
-   * - If multiple outputs exist -> zip them
-   */
-  async function downloadAllOutputs() {
-    if (outputs.length === 0) return;
+  async function runSplit() {
+    resetResultState();
+    setBusy(true);
+    setProgress({ done: 0, total: 1 });
+    setProgressLabel(undefined);
 
-    // Single file: direct download
-    if (outputs.length === 1) {
-      const one = outputs[0];
-      downloadBytes(one.bytes, one.name, one.mime);
-      return;
+    try {
+      if (items.length !== 1) {
+        throw new Error("Split works with exactly one input PDF.");
+      }
+
+      const file = items[0].file;
+
+      let out: ProcessedItem[] = [];
+
+      if (splitMode === "each") {
+        out = await splitPdfEachPage(file, (done, total, label) => {
+          setProgress({ done, total });
+          setProgressLabel(label);
+        });
+      } else {
+        const groups = parseSplitGroups(splitGroups);
+        out = await splitPdfByGroups(file, groups, (done, total, label) => {
+          setProgress({ done, total });
+          setProgressLabel(label);
+        });
+      }
+
+      setOutputs(out);
+    } catch (err: any) {
+      setError(err?.message ?? "Unexpected error while splitting PDF.");
+    } finally {
+      setBusy(false);
+      setProgressLabel(undefined);
     }
-
-    // Multiple: ZIP
-    const zip = new JSZip();
-    for (const o of outputs) {
-      zip.file(o.name, o.bytes);
-    }
-
-    const zipped = await zip.generateAsync({ type: "uint8array" });
-    downloadBytes(zipped, "pdf-transform-results.zip", "application/zip");
   }
 
-  const primaryAction = mode === "merge" ? runMerge : runRemovePages;
-  const primaryDisabled =
-    busy || (mode === "merge" ? !canMerge : !canRemovePages);
+  async function runExtract() {
+    resetResultState();
+    setBusy(true);
+    setProgress({ done: 0, total: 1 });
+    setProgressLabel(undefined);
 
+    try {
+      if (items.length !== 1) {
+        throw new Error("Extract works with exactly one input PDF.");
+      }
+
+      const pagesToKeep = parsePageRanges(extractRanges);
+      if (pagesToKeep.size === 0) {
+        throw new Error("Please enter at least one page number to extract.");
+      }
+
+      const out = await extractPagesFromPdf(
+        items[0].file,
+        pagesToKeep,
+        (label) => {
+          setProgressLabel(label);
+        }
+      );
+
+      setOutputs([out]);
+      setProgress({ done: 1, total: 1 });
+    } catch (err: any) {
+      setError(err?.message ?? "Unexpected error while extracting pages.");
+    } finally {
+      setBusy(false);
+      setProgressLabel(undefined);
+    }
+  }
+
+  async function runRotate() {
+    resetResultState();
+    setBusy(true);
+    setProgress({ done: 0, total: items.length });
+    setProgressLabel(undefined);
+
+    try {
+      // If empty => rotate all pages (good UX)
+      const pages =
+        rotateRanges.trim().length > 0
+          ? parsePageRanges(rotateRanges)
+          : new Set<number>();
+
+      const out: ProcessedItem[] = [];
+      let done = 0;
+
+      for (const it of items) {
+        const processed = await rotatePagesInPdf(
+          it.file,
+          rotateAngle,
+          pages,
+          (label) => {
+            setProgressLabel(label);
+          }
+        );
+
+        out.push(processed);
+        done += 1;
+        setProgress({ done, total: items.length });
+      }
+
+      setOutputs(out);
+    } catch (err: any) {
+      setError(err?.message ?? "Unexpected error while rotating pages.");
+    } finally {
+      setBusy(false);
+      setProgressLabel(undefined);
+    }
+  }
+
+  async function runReorder() {
+    resetResultState();
+    setBusy(true);
+    setProgress({ done: 0, total: 1 });
+    setProgressLabel(undefined);
+
+    try {
+      if (items.length !== 1) {
+        throw new Error("Reorder works with exactly one input PDF.");
+      }
+
+      const order = parsePageOrder(reorderInput);
+
+      const out = await reorderPagesInPdf(items[0].file, order, (label) => {
+        setProgressLabel(label);
+      });
+
+      setOutputs([out]);
+      setProgress({ done: 1, total: 1 });
+    } catch (err: any) {
+      setError(err?.message ?? "Unexpected error while reordering pages.");
+    } finally {
+      setBusy(false);
+      setProgressLabel(undefined);
+    }
+  }
+
+  /**
+   * Dispatch the primary action based on current mode.
+   */
+  const primaryAction = (() => {
+    if (mode === "merge") return runMerge;
+    if (mode === "removePages") return runRemovePages;
+    if (mode === "split") return runSplit;
+    if (mode === "extract") return runExtract;
+    if (mode === "rotate") return runRotate;
+    return runReorder;
+  })();
+
+  /**
+   * Primary button label based on mode.
+   */
+  const primaryLabel =
+    mode === "merge"
+      ? "Merge"
+      : mode === "removePages"
+      ? "Remove Pages"
+      : mode === "split"
+      ? "Split"
+      : mode === "extract"
+      ? "Extract"
+      : mode === "rotate"
+      ? "Rotate"
+      : "Reorder";
+
+  // ---------------------------
+  // Styling helpers (keeps JSX clean)
+  // ---------------------------
+  const activePill =
+    "rounded-full bg-zinc-100 px-4 py-2 text-sm font-medium text-black";
+  const inactivePill =
+    "rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900";
+
+  // ---------------------------
+  // Render
+  // ---------------------------
   return (
     <div className="mx-auto max-w-4xl p-6">
       <div className="mb-8">
         <h1 className="text-2xl font-semibold tracking-tight">PDF Transform</h1>
         <p className="mt-2 text-sm text-zinc-400">
-          Merge PDFs or remove specific pages.
+          Merge, split, extract, rotate, reorder.
         </p>
       </div>
 
@@ -274,11 +509,7 @@ export default function Home() {
             setMode("merge");
             resetResultState();
           }}
-          className={
-            mode === "merge"
-              ? "rounded-full bg-zinc-100 px-4 py-2 text-sm font-medium text-black"
-              : "rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
-          }
+          className={mode === "merge" ? activePill : inactivePill}
         >
           Merge PDFs
         </button>
@@ -289,13 +520,53 @@ export default function Home() {
             setMode("removePages");
             resetResultState();
           }}
-          className={
-            mode === "removePages"
-              ? "rounded-full bg-zinc-100 px-4 py-2 text-sm font-medium text-black"
-              : "rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-900"
-          }
+          className={mode === "removePages" ? activePill : inactivePill}
         >
           Remove Pages
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMode("split");
+            resetResultState();
+          }}
+          className={mode === "split" ? activePill : inactivePill}
+        >
+          Split PDF
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMode("extract");
+            resetResultState();
+          }}
+          className={mode === "extract" ? activePill : inactivePill}
+        >
+          Extract Pages
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMode("rotate");
+            resetResultState();
+          }}
+          className={mode === "rotate" ? activePill : inactivePill}
+        >
+          Rotate Pages
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMode("reorder");
+            resetResultState();
+          }}
+          className={mode === "reorder" ? activePill : inactivePill}
+        >
+          Reorder Pages
         </button>
       </div>
 
@@ -314,6 +585,11 @@ export default function Home() {
               Max {MAX_FILES} files • Max {humanFileSize(MAX_SIZE_PER_FILE)} per
               file
             </div>
+            {(mode === "split" || mode === "extract" || mode === "reorder") && (
+              <div className="mt-2 text-xs text-amber-300/90">
+                Note: This mode works with exactly 1 input PDF.
+              </div>
+            )}
           </div>
 
           <div className="flex gap-2">
@@ -348,6 +624,7 @@ export default function Home() {
           </div>
         </div>
 
+        {/* Selected files */}
         {items.length > 0 && (
           <div className="mt-5 border-t border-zinc-800 pt-4">
             <div className="mb-2 text-xs text-zinc-500">
@@ -371,6 +648,7 @@ export default function Home() {
                   </div>
 
                   <div className="flex flex-wrap gap-2">
+                    {/* Reordering files only matters for merge mode */}
                     {mode === "merge" && (
                       <>
                         <button
@@ -414,6 +692,10 @@ export default function Home() {
         )}
       </div>
 
+      {/* ---------------------------
+          Mode-specific configuration panels
+         --------------------------- */}
+
       {/* Remove pages config */}
       {mode === "removePages" && (
         <div className="mb-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 shadow-sm">
@@ -426,12 +708,154 @@ export default function Home() {
           </div>
 
           <input
-            value={pageRanges}
+            value={removeRanges}
             onChange={(e) => {
               resetResultState();
-              setPageRanges(e.target.value);
+              setRemoveRanges(e.target.value);
             }}
             placeholder="e.g. 1,3,10-12"
+            className="mt-4 w-full rounded-xl border border-zinc-800 bg-black/30 px-4 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-zinc-600"
+            disabled={busy}
+          />
+        </div>
+      )}
+
+      {/* Split config */}
+      {mode === "split" && (
+        <div className="mb-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 shadow-sm">
+          <div className="text-sm font-medium text-zinc-200">Split options</div>
+
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                resetResultState();
+                setSplitMode("each");
+              }}
+              className={splitMode === "each" ? activePill : inactivePill}
+              disabled={busy}
+            >
+              Each page
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                resetResultState();
+                setSplitMode("groups");
+              }}
+              className={splitMode === "groups" ? activePill : inactivePill}
+              disabled={busy}
+            >
+              By groups
+            </button>
+          </div>
+
+          {splitMode === "groups" && (
+            <>
+              <div className="mt-3 text-xs text-zinc-500">
+                Example: <span className="text-zinc-300">1-3,4-6,10</span> (each
+                chunk becomes one output PDF)
+              </div>
+
+              <input
+                value={splitGroups}
+                onChange={(e) => {
+                  resetResultState();
+                  setSplitGroups(e.target.value);
+                }}
+                placeholder="e.g. 1-3,4-6,10"
+                className="mt-4 w-full rounded-xl border border-zinc-800 bg-black/30 px-4 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-zinc-600"
+                disabled={busy}
+              />
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Extract config */}
+      {mode === "extract" && (
+        <div className="mb-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 shadow-sm">
+          <div className="text-sm font-medium text-zinc-200">
+            Pages to extract (keep)
+          </div>
+          <div className="mt-2 text-xs text-zinc-500">
+            Example: <span className="text-zinc-300">1,3,10-12</span>
+          </div>
+
+          <input
+            value={extractRanges}
+            onChange={(e) => {
+              resetResultState();
+              setExtractRanges(e.target.value);
+            }}
+            placeholder="e.g. 1,3,10-12"
+            className="mt-4 w-full rounded-xl border border-zinc-800 bg-black/30 px-4 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-zinc-600"
+            disabled={busy}
+          />
+        </div>
+      )}
+
+      {/* Rotate config */}
+      {mode === "rotate" && (
+        <div className="mb-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 shadow-sm">
+          <div className="text-sm font-medium text-zinc-200">Rotate pages</div>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <span className="text-xs text-zinc-500">Angle:</span>
+
+            {[90, 180, 270].map((a) => (
+              <button
+                key={a}
+                type="button"
+                onClick={() => {
+                  resetResultState();
+                  setRotateAngle(a as 90 | 180 | 270);
+                }}
+                className={rotateAngle === a ? activePill : inactivePill}
+                disabled={busy}
+              >
+                {a}°
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-3 text-xs text-zinc-500">
+            Optional: choose which pages to rotate. Leave empty to rotate{" "}
+            <span className="text-zinc-300">all pages</span>.
+          </div>
+
+          <input
+            value={rotateRanges}
+            onChange={(e) => {
+              resetResultState();
+              setRotateRanges(e.target.value);
+            }}
+            placeholder="e.g. 1,3,10-12 (leave empty for all pages)"
+            className="mt-4 w-full rounded-xl border border-zinc-800 bg-black/30 px-4 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-zinc-600"
+            disabled={busy}
+          />
+        </div>
+      )}
+
+      {/* Reorder config */}
+      {mode === "reorder" && (
+        <div className="mb-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 shadow-sm">
+          <div className="text-sm font-medium text-zinc-200">
+            Page order (advanced)
+          </div>
+          <div className="mt-2 text-xs text-zinc-500">
+            Provide the full order using 1-based page numbers. Example:{" "}
+            <span className="text-zinc-300">3,1,2,4</span>
+          </div>
+
+          <input
+            value={reorderInput}
+            onChange={(e) => {
+              resetResultState();
+              setReorderInput(e.target.value);
+            }}
+            placeholder="e.g. 3,1,2,4"
             className="mt-4 w-full rounded-xl border border-zinc-800 bg-black/30 px-4 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-zinc-600"
             disabled={busy}
           />
@@ -464,7 +888,7 @@ export default function Home() {
           disabled={primaryDisabled}
           className="rounded-xl bg-zinc-100 px-5 py-2.5 text-sm font-medium text-black hover:opacity-90 disabled:opacity-40"
         >
-          {mode === "merge" ? "Merge" : "Remove Pages"}
+          {primaryLabel}
         </button>
 
         <button
@@ -515,7 +939,15 @@ export default function Home() {
         </div>
       )}
 
-      <footer className="text-center text-sm text-zinc-500">
+      {/* Footer notes */}
+      <div className="mt-10 text-xs text-zinc-600">
+        <div>
+          Notes: very large PDFs may be slow or memory-heavy because everything
+          runs in the browser.
+        </div>
+      </div>
+
+      <footer className="text-center text-sm text-zinc-500 mt-10">
         <p>
           Built by{" "}
           <a

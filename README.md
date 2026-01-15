@@ -17,7 +17,7 @@ Everything runs **directly in the browser** — no server, no uploads, no backen
 
 You can use the app here:
 
-👉 **https://rcp16-pdf-transform.vercel.app/**
+👉 **https://rcp16-pdf-transform.vercel.app**
 
 ---
 
