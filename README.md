@@ -1,34 +1,125 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# PDF Transform
 
-## Getting Started
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
-First, run the development server:
+A simple, fast, and fully client-side PDF utility app built with **Next.js v16**.
+
+This project allows you to:
+
+- **Merge multiple PDFs** into a single file
+- **Remove specific pages** from one or more PDFs
+
+Everything runs **directly in the browser** — no server, no uploads, no backend.
+
+---
+
+## 🚀 Live App
+
+You can use the app here:
+
+👉 **https://rcp16-pdf-transform.vercel.app/**
+
+---
+
+## ✨ Features
+
+### ✅ Merge PDFs
+
+- Select multiple PDF files
+- Reorder files using **↑ / ↓**
+- Export a single merged PDF
+
+### ✅ Remove Pages
+
+- Remove pages using a range input like:
+  - `1`
+  - `1,3,10`
+  - `2-5`
+  - `1,3,10-12`
+- Works with **one or many PDFs**
+- If multiple PDFs are processed, you can download everything as a **ZIP**
+
+---
+
+## 🧠 How It Works
+
+This app uses:
+
+- `pdf-lib` for PDF manipulation (merge / copy pages / rebuild files)
+- `JSZip` to generate ZIP downloads when multiple outputs are produced
+
+All PDF operations happen in-memory, using `Uint8Array` and `ArrayBuffer`.
+
+---
+
+## 🧩 Tech Stack
+
+- **Next.js v16** (App Router)
+- **React 19**
+- **TypeScript**
+- **Tailwind CSS v4**
+- **pdf-lib**
+- **JSZip**
+
+---
+
+## 📦 Installation
+
+Install dependencies:
+
+```bash
+npm install
+```
+
+Run the development server:
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Build for production:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+npm run build
+npm start
+```
 
-## Learn More
+---
 
-To learn more about Next.js, take a look at the following resources:
+## 🛡️ Notes & Limitations
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- This is a **client-side** tool. Large PDFs can consume a lot of memory.
+- Performance depends on your device and PDF size.
+- The app validates:
+  - file type (PDF only)
+  - max file count
+  - max size per file
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+---
 
-## Deploy on Vercel
+## 🧪 Page Range Syntax (Remove Pages)
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+The "Remove Pages" feature accepts:
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+| Input Example | Meaning                      |
+| ------------- | ---------------------------- |
+| `1`           | remove page 1                |
+| `1,3,5`       | remove pages 1, 3 and 5      |
+| `10-15`       | remove pages 10 to 15        |
+| `1,3,10-12`   | mix of single pages + ranges |
+
+> Pages are **1-based**, exactly how users see them in PDF readers.
+
+---
+
+## 🔒 Privacy
+
+This app does **not** upload your PDFs anywhere.
+
+All processing happens locally in your browser.
+
+---
+
+## 📄 License
+
+MIT License © 2026 renanrcp16
