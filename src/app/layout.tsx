@@ -69,13 +69,7 @@ export const metadata: Metadata = {
    * Extra app-ish metadata (optional, but nice to have)
    */
   applicationName: siteName,
-  generator: "Next.js",
-
-  /**
-   * Controls how the browser sends referrer info when navigating away.
-   * "origin-when-cross-origin" is a reasonable privacy-friendly default.
-   */
-  referrer: "origin-when-cross-origin",
+  referrer: "no-referrer",
 
   /**
    * Keywords are not as important for modern SEO,

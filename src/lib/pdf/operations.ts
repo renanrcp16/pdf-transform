@@ -1,367 +1,151 @@
-import { PDFDocument, degrees } from "pdf-lib";
-import type { ProcessedItem } from "@/lib/pdf/types";
-import { buildOutputName } from "@/lib/pdf/utils";
+import { degrees, DecompressionBombError, EncryptedPDFError, PDFDocument, PDFRawStream } from "@pdfme/pdf-lib";
+import { PDF_LIMITS, PdfError, validateInputSizes, validateSelectionLength } from "./limits";
+import { outputName, uniqueOutputNames } from "./names";
+import { parseSelection } from "./selection";
+import type { PdfBytes, PdfOperation } from "./types";
 
-async function fileToBytes(file: File) {
-  return new Uint8Array(await file.arrayBuffer());
-}
+type ReportProgress = (done: number, total: number, label: string) => void;
 
-/**
- * Extract pages into a NEW PDF.
- * (This is essentially "keep these pages", unlike removePages which "drops pages".)
- */
-export async function extractPagesFromPdf(
-  file: File,
-  pagesToKeep: Set<number>,
-  onProgress?: (label?: string) => void
-): Promise<ProcessedItem> {
-  onProgress?.(`Loading "${file.name}"...`);
-
-  const bytes = await fileToBytes(file);
-  const src = await PDFDocument.load(bytes);
-
-  const totalPages = src.getPageCount();
-
-  // Filter to valid page numbers in range.
-  const keep: number[] = [];
-  for (const p of pagesToKeep) {
-    if (p >= 1 && p <= totalPages) keep.push(p);
+async function loadPdf(file: File) {
+  const buffer = await file.arrayBuffer();
+  const decoder = new TextDecoder();
+  const header = decoder.decode(buffer.slice(0, 16));
+  const tail = decoder.decode(buffer.slice(Math.max(0, buffer.byteLength - 1024)));
+  const eof = tail.replace(/[\s\p{Cc}]+$/u, "").endsWith("%%EOF");
+  if (!/^%PDF-(?:1\.[0-7]|2\.0)[\r\n]/.test(header) || !eof) {
+    throw new PdfError("Invalid or incomplete PDF. Check the file and try again.");
   }
-
-  if (pagesToKeep.size > 0 && keep.length === 0) {
-    throw new Error(
-      `None of the selected pages exist in "${file.name}". It has ${totalPages} page(s).`
-    );
-  }
-
-  // pdf-lib expects 0-based indices
-  const keepIndices = keep.sort((a, b) => a - b).map((p) => p - 1);
-
-  if (keepIndices.length === 0) {
-    throw new Error("Please select at least one page to extract.");
-  }
-
-  const out = await PDFDocument.create();
-
-  onProgress?.(`Copying selected pages for "${file.name}"...`);
-  const copied = await out.copyPages(src, keepIndices);
-  copied.forEach((p) => out.addPage(p));
-
-  onProgress?.(`Saving "${file.name}"...`);
-  const outBytes = await out.save();
-
-  return {
-    name: buildOutputName(file.name, ".extracted"),
-    mime: "application/pdf",
-    bytes: new Uint8Array(outBytes),
-  };
-}
-
-/**
- * Rotate selected pages.
- *
- * @param angle Must be 90, 180, or 270.
- * @param pagesToRotate If empty => rotate ALL pages (nice UX).
- */
-export async function rotatePagesInPdf(
-  file: File,
-  angle: 90 | 180 | 270,
-  pagesToRotate: Set<number>,
-  onProgress?: (label?: string) => void
-): Promise<ProcessedItem> {
-  onProgress?.(`Loading "${file.name}"...`);
-
-  const bytes = await fileToBytes(file);
-  const doc = await PDFDocument.load(bytes);
-
-  const totalPages = doc.getPageCount();
-
-  // If user didn't specify pages, rotate all.
-  const rotateAll = pagesToRotate.size === 0;
-
-  for (let i = 0; i < totalPages; i++) {
-    const pageNumber = i + 1;
-    const shouldRotate = rotateAll || pagesToRotate.has(pageNumber);
-    if (!shouldRotate) continue;
-
-    const page = doc.getPage(i);
-
-    // Keep existing rotation and add new rotation.
-    const current = page.getRotation().angle;
-    const next = (current + angle) % 360;
-
-    page.setRotation(degrees(next));
-  }
-
-  onProgress?.(`Saving "${file.name}"...`);
-  const outBytes = await doc.save();
-
-  return {
-    name: buildOutputName(file.name, `.rotated-${angle}`),
-    mime: "application/pdf",
-    bytes: new Uint8Array(outBytes),
-  };
-}
-
-/**
- * Reorder pages by a specific 1-based order array.
- * Example: order [3,1,2] => new PDF with page 3 then 1 then 2.
- */
-export async function reorderPagesInPdf(
-  file: File,
-  order: number[],
-  onProgress?: (label?: string) => void
-): Promise<ProcessedItem> {
-  onProgress?.(`Loading "${file.name}"...`);
-
-  const bytes = await fileToBytes(file);
-  const src = await PDFDocument.load(bytes);
-
-  const totalPages = src.getPageCount();
-
-  if (order.length === 0) {
-    throw new Error("Please provide a page order like: 3,1,2,4");
-  }
-
-  // Validate: must be exactly all pages, with no duplicates, within range
-  const unique = new Set(order);
-
-  if (unique.size !== order.length) {
-    throw new Error("Page order contains duplicates.");
-  }
-
-  if (order.some((p) => p < 1 || p > totalPages)) {
-    throw new Error(`Page order must be between 1 and ${totalPages}.`);
-  }
-
-  if (order.length !== totalPages) {
-    throw new Error(
-      `Page order must contain exactly ${totalPages} numbers (one per page).`
-    );
-  }
-
-  const indices = order.map((p) => p - 1);
-
-  const out = await PDFDocument.create();
-
-  onProgress?.(`Copying pages for "${file.name}"...`);
-  const copied = await out.copyPages(src, indices);
-  copied.forEach((p) => out.addPage(p));
-
-  onProgress?.(`Saving "${file.name}"...`);
-  const outBytes = await out.save();
-
-  return {
-    name: buildOutputName(file.name, ".reordered"),
-    mime: "application/pdf",
-    bytes: new Uint8Array(outBytes),
-  };
-}
-
-/**
- * Split a PDF into multiple PDFs.
- *
- * Modes:
- * - splitEachPage: one output PDF per page
- * - splitGroups: outputs based on groups of pages (each group => one PDF)
- */
-export async function splitPdfEachPage(
-  file: File,
-  onProgress?: (done: number, total: number, label?: string) => void
-): Promise<ProcessedItem[]> {
-  const bytes = await fileToBytes(file);
-  const src = await PDFDocument.load(bytes);
-
-  const totalPages = src.getPageCount();
-  const out: ProcessedItem[] = [];
-
-  for (let i = 0; i < totalPages; i++) {
-    onProgress?.(
-      i,
-      totalPages,
-      `Splitting "${file.name}" (page ${i + 1}/${totalPages})...`
-    );
-
-    const one = await PDFDocument.create();
-    const [copied] = await one.copyPages(src, [i]);
-    one.addPage(copied);
-
-    const outBytes = await one.save();
-
-    out.push({
-      name: buildOutputName(file.name, `.page-${i + 1}`),
-      mime: "application/pdf",
-      bytes: new Uint8Array(outBytes),
+  try {
+    return await PDFDocument.load(buffer, {
+      ignoreEncryption: false,
+      throwOnInvalidObject: true,
+      updateMetadata: false,
     });
+  } catch (error) {
+    if (error instanceof EncryptedPDFError) {
+      throw new PdfError("Encrypted or password-protected PDFs are unsupported.");
+    }
+    if (error instanceof DecompressionBombError) {
+      throw new PdfError("A decoded PDF stream is too large.");
+    }
+    throw new PdfError("This PDF is damaged or uses an unsupported structure.");
   }
-
-  onProgress?.(totalPages, totalPages, `Finished splitting "${file.name}".`);
-  return out;
 }
 
-export async function splitPdfByGroups(
-  file: File,
-  groups: Set<number>[],
-  onProgress?: (done: number, total: number, label?: string) => void
-): Promise<ProcessedItem[]> {
-  if (groups.length === 0) {
-    throw new Error('Please provide split groups like: "1-3,4-6,10".');
+async function copyPages(target: PDFDocument, source: PDFDocument, indices: number[]) {
+  for (const page of await target.copyPages(source, indices)) target.addPage(page);
+}
+
+export async function processPdfs(files: File[], operation: PdfOperation, report: ReportProgress) {
+  validateInputSizes(files);
+  const { mode } = operation;
+  const singleFile = mode === "split" || mode === "extract" || mode === "reorder";
+  if ((singleFile && files.length !== 1) || files.length < (mode === "merge" ? 2 : 1)) {
+    throw new PdfError("Select the required number of input PDFs for this operation.");
+  }
+  if ("pages" in operation) validateSelectionLength(operation.pages);
+  if (mode === "split" && operation.groups !== null) validateSelectionLength(operation.groups);
+  if (mode === "rotate" && ![90, 180, 270].includes(operation.angle)) {
+    throw new PdfError("Select a valid rotation angle.");
   }
 
-  const bytes = await fileToBytes(file);
-  const src = await PDFDocument.load(bytes);
+  const outputs: PdfBytes[] = [];
+  let inputPages = 0;
+  let outputBytes = 0;
+  const merged = mode === "merge" ? await PDFDocument.create() : null;
 
-  const totalPages = src.getPageCount();
+  async function save(doc: PDFDocument, name: string) {
+    if (outputs.length >= PDF_LIMITS.outputFiles) throw new PdfError("Too many output documents.");
+    let streamBytes = 0;
+    for (const [, object] of doc.context.enumerateIndirectObjects()) {
+      if (object instanceof PDFRawStream) streamBytes += object.getContentsSize();
+      if (outputBytes + streamBytes > PDF_LIMITS.outputBytes) {
+        throw new PdfError("Combined PDF output is too large.");
+      }
+    }
+    const bytes = await doc.save();
+    outputBytes += bytes.byteLength;
+    if (outputBytes > PDF_LIMITS.outputBytes) throw new PdfError("Combined PDF output is too large.");
+    outputs.push({ name, bytes: bytes.buffer as ArrayBuffer });
+  }
 
-  // Convert each group set to a sorted 0-based array, validate.
-  const normalized = groups.map((set, idx) => {
-    const arr = Array.from(set)
-      .filter((p) => p >= 1 && p <= totalPages)
-      .sort((a, b) => a - b)
-      .map((p) => p - 1);
-
-    if (arr.length === 0) {
-      throw new Error(
-        `Group #${idx + 1} has no valid pages for "${
-          file.name
-        }" (it has ${totalPages} page(s)).`
-      );
+  for (const [index, file] of files.entries()) {
+    if (mode !== "split") report(index, files.length, `Loading "${file.name}"...`);
+    const source = await loadPdf(file);
+    let count: number;
+    try {
+      count = source.catalog.Pages().Count().asNumber();
+    } catch {
+      throw new PdfError("This PDF has an invalid page structure.");
+    }
+    if (count > PDF_LIMITS.inputPages - inputPages) {
+      throw new PdfError(`Too many input pages. Max total: ${PDF_LIMITS.inputPages}.`);
+    }
+    try {
+      count = source.getPageCount();
+    } catch {
+      throw new PdfError("This PDF has an invalid page structure.");
+    }
+    inputPages += count;
+    if (count === 0) throw new PdfError("The PDF has no pages.");
+    if (inputPages > PDF_LIMITS.inputPages) {
+      throw new PdfError(`Too many input pages. Max total: ${PDF_LIMITS.inputPages}.`);
     }
 
-    return arr;
-  });
-
-  const out: ProcessedItem[] = [];
-
-  for (let i = 0; i < normalized.length; i++) {
-    const indices = normalized[i];
-    onProgress?.(
-      i,
-      normalized.length,
-      `Creating split #${i + 1}/${normalized.length}...`
-    );
-
-    const doc = await PDFDocument.create();
-    const copied = await doc.copyPages(src, indices);
-    copied.forEach((p) => doc.addPage(p));
-
-    const outBytes = await doc.save();
-
-    out.push({
-      name: buildOutputName(file.name, `.split-${i + 1}`),
-      mime: "application/pdf",
-      bytes: new Uint8Array(outBytes),
-    });
+    if (merged) {
+      await copyPages(merged, source, source.getPageIndices());
+    } else if (mode === "split") {
+      if (operation.groups === null && count > PDF_LIMITS.outputFiles) {
+        throw new PdfError(`Too many output documents. Max allowed: ${PDF_LIMITS.outputFiles}.`);
+      }
+      const groups = operation.groups === null
+        ? source.getPageIndices().map((page) => [page])
+        : parseSelection(operation.groups, count, "groups");
+      const suffix = operation.groups === null ? "page" : "split";
+      for (const [group, indices] of groups.entries()) {
+        const label = operation.groups === null
+          ? `Splitting "${file.name}" (page ${group + 1}/${groups.length})...`
+          : `Creating split #${group + 1}/${groups.length}...`;
+        report(group, groups.length, label);
+        const output = await PDFDocument.create();
+        await copyPages(output, source, indices);
+        await save(output, outputName(file.name, `.${suffix}-${group + 1}`));
+      }
+      report(groups.length, groups.length, `Finished splitting "${file.name}".`);
+      continue;
+    } else if (mode === "rotate") {
+      const [indices] = operation.pages.trim()
+        ? parseSelection(operation.pages, count, "ranges")
+        : [source.getPageIndices()];
+      for (const pageIndex of indices) {
+        const page = source.getPage(pageIndex);
+        page.setRotation(degrees((page.getRotation().angle + operation.angle) % 360));
+      }
+      report(index, files.length, `Saving "${file.name}"...`);
+      await save(source, outputName(file.name, `.rotated-${operation.angle}`));
+    } else if (mode !== "merge") {
+      const [selection] = parseSelection(operation.pages, count, mode === "reorder" ? "order" : "ranges");
+      let indices = selection;
+      if (mode === "removePages") {
+        const removed = new Set(selection);
+        indices = source.getPageIndices().filter((page) => !removed.has(page));
+        if (indices.length === 0) throw new PdfError("At least one page must remain.");
+      }
+      const suffixes = { removePages: ".without-pages", extract: ".extracted", reorder: ".reordered" };
+      const output = await PDFDocument.create();
+      report(index, files.length, `Copying ${mode === "reorder" ? "pages" : "selected pages"} for "${file.name}"...`);
+      await copyPages(output, source, indices);
+      report(index, files.length, `Saving "${file.name}"...`);
+      await save(output, outputName(file.name, suffixes[mode]));
+    }
+    report(index + 1, files.length, merged ? `Added "${file.name}".` : `Saving "${file.name}"...`);
   }
 
-  onProgress?.(
-    normalized.length,
-    normalized.length,
-    `Finished splitting "${file.name}".`
-  );
-  return out;
-}
-
-/**
- * Merge many PDFs into a single PDF.
- *
- * @param files Input PDF files in the exact order the user wants.
- * @param onProgress Callback for UI progress.
- */
-export async function mergePdfs(
-  files: File[],
-  onProgress?: (done: number, total: number, label?: string) => void
-): Promise<ProcessedItem> {
-  const total = files.length;
-  let done = 0;
-
-  // Output PDF
-  const outDoc = await PDFDocument.create();
-
-  for (const f of files) {
-    onProgress?.(done, total, `Loading "${f.name}"...`);
-
-    const bytes = await fileToBytes(f);
-    const doc = await PDFDocument.load(bytes);
-
-    // Copy all pages from this doc to output
-    const pageIndices = doc.getPageIndices();
-    const copied = await outDoc.copyPages(doc, pageIndices);
-    copied.forEach((p) => outDoc.addPage(p));
-
-    done += 1;
-    onProgress?.(done, total, `Added "${f.name}".`);
+  if (merged) {
+    report(files.length, files.length, "Saving merged PDF...");
+    await save(merged, "merged.pdf");
   }
 
-  onProgress?.(done, total, "Saving merged PDF...");
-  const outBytes = await outDoc.save();
-
-  return {
-    name: "merged.pdf",
-    mime: "application/pdf",
-    bytes: new Uint8Array(outBytes),
-  };
-}
-
-/**
- * Remove selected pages from ONE PDF.
- *
- * @param file Input PDF file.
- * @param pagesToRemove A set of 1-based page numbers to remove.
- * @param onProgress Optional UI progress callback (used for multi-file batches).
- */
-export async function removePagesFromPdf(
-  file: File,
-  pagesToRemove: Set<number>,
-  onProgress?: (label?: string) => void
-): Promise<ProcessedItem> {
-  onProgress?.(`Loading "${file.name}"...`);
-
-  const bytes = await fileToBytes(file);
-  const src = await PDFDocument.load(bytes);
-
-  const totalPages = src.getPageCount();
-
-  // Convert user-facing 1-based pages into safe logic.
-  // Ignore pages outside range, but we also validate "all pages removed" later.
-  const remove = new Set<number>();
-  for (const p of pagesToRemove) {
-    if (p >= 1 && p <= totalPages) remove.add(p);
-  }
-
-  // If the user typed only out-of-range pages, that's probably a mistake.
-  if (pagesToRemove.size > 0 && remove.size === 0) {
-    throw new Error(
-      `None of the selected pages exist in "${file.name}". It has ${totalPages} page(s).`
-    );
-  }
-
-  // Create output doc and copy only pages that are NOT removed.
-  const out = await PDFDocument.create();
-
-  const keepIndices: number[] = [];
-  for (let i = 0; i < totalPages; i++) {
-    const pageNumber = i + 1; // user-facing
-    if (!remove.has(pageNumber)) keepIndices.push(i);
-  }
-
-  if (keepIndices.length === 0) {
-    throw new Error(
-      `You removed all pages from "${file.name}". At least one page must remain.`
-    );
-  }
-
-  onProgress?.(`Copying pages for "${file.name}"...`);
-
-  const copied = await out.copyPages(src, keepIndices);
-  copied.forEach((p) => out.addPage(p));
-
-  onProgress?.(`Saving "${file.name}"...`);
-  const outBytes = await out.save();
-
-  return {
-    name: buildOutputName(file.name, ".without-pages"),
-    mime: "application/pdf",
-    bytes: new Uint8Array(outBytes),
-  };
+  const names = uniqueOutputNames(outputs.map(({ name }) => name));
+  return outputs.map((output, index) => ({ ...output, name: names[index] }));
 }

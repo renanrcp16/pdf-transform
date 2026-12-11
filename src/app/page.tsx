@@ -1,42 +1,29 @@
 "use client";
 
-/**
- * PDF Transform - Single Page UI
- *
- * UI in one place, heavy PDF logic in src/lib/pdf/operations.ts
- */
-
-import { useMemo, useRef, useState } from "react";
-import JSZip from "jszip";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import ProgressBar from "@/components/progress-bar";
+import { PDF_LIMITS, validateInputSizes, validateSelectionLength } from "@/lib/pdf/limits";
 import type {
+  DownloadItem,
   Mode,
-  ProcessedItem,
+  PdfOperation,
   ProgressState,
   SelectedPdf,
+  WorkerRequest,
 } from "@/lib/pdf/types";
-import { ACCEPTED_MIMES, MAX_FILES, MAX_SIZE_PER_FILE } from "@/lib/pdf/types";
-import {
-  downloadBytes,
-  humanFileSize,
-  makeId,
-  parsePageOrder,
-  parsePageRanges,
-  parseSplitGroups,
-} from "@/lib/pdf/utils";
-import {
-  extractPagesFromPdf,
-  mergePdfs,
-  removePagesFromPdf,
-  reorderPagesInPdf,
-  rotatePagesInPdf,
-  splitPdfByGroups,
-  splitPdfEachPage,
-} from "@/lib/pdf/operations";
+import { downloadBlob, humanFileSize } from "@/lib/pdf/utils";
+import { startWorker } from "@/lib/pdf/worker-client";
 
 export default function Home() {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const activeTask = useRef<ReturnType<typeof startWorker> | null>(null);
+  const nextFileId = useRef(0);
+
+  useEffect(() => () => {
+    activeTask.current?.cancel();
+    activeTask.current = null;
+  }, []);
 
   // ---------------------------
   // Core UI state
@@ -54,7 +41,7 @@ export default function Home() {
     undefined
   );
 
-  const [outputs, setOutputs] = useState<ProcessedItem[]>([]);
+  const [outputs, setOutputs] = useState<DownloadItem[]>([]);
 
   // ---------------------------
   // Mode-specific configuration
@@ -105,37 +92,18 @@ export default function Home() {
   }
 
   function normalizeFileList(list: FileList | File[]) {
+    if (activeTask.current || list.length === 0) return;
     resetResultState();
 
-    const arr = Array.from(list);
-
-    if (items.length + arr.length > MAX_FILES) {
-      setError(`Too many files. Max allowed: ${MAX_FILES}.`);
+    try {
+      validateInputSizes(list, items.length, totalSize);
+    } catch (failure) {
+      setError((failure as Error).message);
       return;
     }
 
-    const invalidType = arr.find(
-      (f) => !ACCEPTED_MIMES.includes(f.type as any)
-    );
-    if (invalidType) {
-      setError(
-        `Unsupported file type: ${invalidType.name} (${invalidType.type}).`
-      );
-      return;
-    }
-
-    const tooBig = arr.find((f) => f.size > MAX_SIZE_PER_FILE);
-    if (tooBig) {
-      setError(
-        `File too large: ${tooBig.name} (${humanFileSize(
-          tooBig.size
-        )}). Max per file is ${humanFileSize(MAX_SIZE_PER_FILE)}.`
-      );
-      return;
-    }
-
-    const newOnes: SelectedPdf[] = arr.map((f) => ({ id: makeId(), file: f }));
-    setItems((prev) => [...prev, ...newOnes]);
+    const newItems = Array.from(list, (file) => ({ id: String(nextFileId.current++), file }));
+    setItems((prev) => [...prev, ...newItems]);
   }
 
   function onPickFiles(e: React.ChangeEvent<HTMLInputElement>) {
@@ -174,213 +142,86 @@ export default function Home() {
     });
   }
 
-  async function downloadAllOutputs() {
-    if (outputs.length === 0) return;
-
-    if (outputs.length === 1) {
-      const one = outputs[0];
-      downloadBytes(one.bytes, one.name, one.mime);
-      return;
-    }
-
-    const zip = new JSZip();
-    for (const o of outputs) zip.file(o.name, o.bytes);
-
-    const zipped = await zip.generateAsync({ type: "uint8array" });
-    downloadBytes(zipped, "pdf-transform-results.zip", "application/zip");
-  }
-
-  // ---------------------------
-  // Actions (one per mode)
-  // ---------------------------
-  async function runMerge() {
-    resetResultState();
+  async function runTask(request: WorkerRequest) {
+    if (activeTask.current) return;
+    setError(null);
     setBusy(true);
-    setProgress({ done: 0, total: items.length });
+    setProgress({ done: 0, total: request.kind === "zip" ? 100 : request.files.length });
     setProgressLabel(undefined);
 
+    let task: ReturnType<typeof startWorker>;
     try {
-      const files = items.map((x) => x.file);
-      const merged = await mergePdfs(files, (done, total, label) => {
-        setProgress({ done, total });
+      task = startWorker(request, (value, label) => {
+        if (activeTask.current !== task) return;
+        setProgress(value);
         setProgressLabel(label);
       });
-      setOutputs([merged]);
-    } catch (err: any) {
-      setError(err?.message ?? "Unexpected error while merging PDFs.");
-    } finally {
+    } catch {
+      setError("Could not start the PDF worker. Reload the page or try again.");
       setBusy(false);
-      setProgressLabel(undefined);
+      return;
     }
-  }
-
-  async function runRemovePages() {
-    resetResultState();
-    setBusy(true);
-    setProgress({ done: 0, total: items.length });
-    setProgressLabel(undefined);
+    activeTask.current = task;
 
     try {
-      const pagesToRemove = parsePageRanges(removeRanges);
-      if (pagesToRemove.size === 0)
-        throw new Error("Please enter at least one page number to remove.");
-
-      const out: ProcessedItem[] = [];
-      let done = 0;
-
-      for (const it of items) {
-        const processed = await removePagesFromPdf(
-          it.file,
-          pagesToRemove,
-          (label) => setProgressLabel(label)
-        );
-        out.push(processed);
-        done += 1;
-        setProgress({ done, total: items.length });
-      }
-
-      setOutputs(out);
-    } catch (err: any) {
-      setError(err?.message ?? "Unexpected error while removing pages.");
-    } finally {
-      setBusy(false);
-      setProgressLabel(undefined);
-    }
-  }
-
-  async function runSplit() {
-    resetResultState();
-    setBusy(true);
-    setProgress({ done: 0, total: 1 });
-    setProgressLabel(undefined);
-
-    try {
-      if (items.length !== 1)
-        throw new Error("Split works with exactly one input PDF.");
-      const file = items[0].file;
-
-      let out: ProcessedItem[] = [];
-
-      if (splitMode === "each") {
-        out = await splitPdfEachPage(file, (done, total, label) => {
-          setProgress({ done, total });
-          setProgressLabel(label);
-        });
+      const files = await task.result;
+      if (activeTask.current !== task) return;
+      if (request.kind === "zip") {
+        const [zip] = files;
+        downloadBlob(new Blob([zip.bytes], { type: "application/zip" }), zip.name);
       } else {
-        const groups = parseSplitGroups(splitGroups);
-        out = await splitPdfByGroups(file, groups, (done, total, label) => {
-          setProgress({ done, total });
-          setProgressLabel(label);
-        });
+        setOutputs(files.map(({ name, bytes }) => ({
+          name,
+          blob: new Blob([bytes], { type: "application/pdf" }),
+        })));
       }
-
-      setOutputs(out);
-    } catch (err: any) {
-      setError(err?.message ?? "Unexpected error while splitting PDF.");
-    } finally {
-      setBusy(false);
-      setProgressLabel(undefined);
-    }
-  }
-
-  async function runExtract() {
-    resetResultState();
-    setBusy(true);
-    setProgress({ done: 0, total: 1 });
-    setProgressLabel(undefined);
-
-    try {
-      if (items.length !== 1)
-        throw new Error("Extract works with exactly one input PDF.");
-
-      const pagesToKeep = parsePageRanges(extractRanges);
-      if (pagesToKeep.size === 0)
-        throw new Error("Please enter at least one page number to extract.");
-
-      const out = await extractPagesFromPdf(
-        items[0].file,
-        pagesToKeep,
-        (label) => setProgressLabel(label)
-      );
-      setOutputs([out]);
-      setProgress({ done: 1, total: 1 });
-    } catch (err: any) {
-      setError(err?.message ?? "Unexpected error while extracting pages.");
-    } finally {
-      setBusy(false);
-      setProgressLabel(undefined);
-    }
-  }
-
-  async function runRotate() {
-    resetResultState();
-    setBusy(true);
-    setProgress({ done: 0, total: items.length });
-    setProgressLabel(undefined);
-
-    try {
-      const pages =
-        rotateRanges.trim().length > 0
-          ? parsePageRanges(rotateRanges)
-          : new Set<number>();
-
-      const out: ProcessedItem[] = [];
-      let done = 0;
-
-      for (const it of items) {
-        const processed = await rotatePagesInPdf(
-          it.file,
-          rotateAngle,
-          pages,
-          (label) => setProgressLabel(label)
-        );
-        out.push(processed);
-        done += 1;
-        setProgress({ done, total: items.length });
+    } catch (failure) {
+      if (activeTask.current === task) {
+        setError(failure instanceof Error ? failure.message : "Could not complete this operation.");
       }
-
-      setOutputs(out);
-    } catch (err: any) {
-      setError(err?.message ?? "Unexpected error while rotating pages.");
     } finally {
-      setBusy(false);
-      setProgressLabel(undefined);
+      if (activeTask.current === task) {
+        activeTask.current = null;
+        setBusy(false);
+        setProgressLabel(undefined);
+      }
     }
   }
 
-  async function runReorder() {
+  function downloadAllOutputs() {
+    if (activeTask.current || outputs.length === 0) return;
+    if (outputs.length === 1) {
+      const [output] = outputs;
+      downloadBlob(output.blob, output.name);
+      return;
+    }
+    void runTask({ kind: "zip", files: outputs });
+  }
+
+  function primaryAction() {
+    if (activeTask.current || primaryDisabled) return;
     resetResultState();
-    setBusy(true);
-    setProgress({ done: 0, total: 1 });
-    setProgressLabel(undefined);
 
+    const operations: Record<Mode, PdfOperation> = {
+      merge: { mode: "merge" },
+      removePages: { mode: "removePages", pages: removeRanges },
+      split: { mode: "split", groups: splitMode === "each" ? null : splitGroups },
+      extract: { mode: "extract", pages: extractRanges },
+      rotate: { mode: "rotate", angle: rotateAngle, pages: rotateRanges },
+      reorder: { mode: "reorder", pages: reorderInput },
+    };
+    const operation = operations[mode];
     try {
-      if (items.length !== 1)
-        throw new Error("Reorder works with exactly one input PDF.");
-
-      const order = parsePageOrder(reorderInput);
-      const out = await reorderPagesInPdf(items[0].file, order, (label) =>
-        setProgressLabel(label)
-      );
-
-      setOutputs([out]);
-      setProgress({ done: 1, total: 1 });
-    } catch (err: any) {
-      setError(err?.message ?? "Unexpected error while reordering pages.");
-    } finally {
-      setBusy(false);
-      setProgressLabel(undefined);
+      if ("pages" in operation) validateSelectionLength(operation.pages);
+      if (operation.mode === "split" && operation.groups !== null) {
+        validateSelectionLength(operation.groups);
+      }
+    } catch (failure) {
+      setError((failure as Error).message);
+      return;
     }
+    void runTask({ kind: "pdf", operation, files: items.map(({ file }) => file) });
   }
-
-  const primaryAction = (() => {
-    if (mode === "merge") return runMerge;
-    if (mode === "removePages") return runRemovePages;
-    if (mode === "split") return runSplit;
-    if (mode === "extract") return runExtract;
-    if (mode === "rotate") return runRotate;
-    return runReorder;
-  })();
 
   const primaryLabel =
     mode === "merge"
@@ -517,7 +358,7 @@ export default function Home() {
                 Drop PDF files here
               </div>
               <div className="mt-1 text-xs text-zinc-500">
-                Max {MAX_FILES} files • Max {humanFileSize(MAX_SIZE_PER_FILE)}{" "}
+                Max {PDF_LIMITS.files} files • Max {humanFileSize(PDF_LIMITS.fileBytes)}{" "}
                 per file
               </div>
               {(mode === "split" ||
@@ -533,7 +374,7 @@ export default function Home() {
               <input
                 ref={inputRef}
                 type="file"
-                accept="application/pdf"
+                accept=".pdf,application/pdf"
                 multiple
                 className="hidden"
                 onChange={onPickFiles}
@@ -851,13 +692,13 @@ export default function Home() {
                       {o.name}
                     </div>
                     <div className="mt-1 text-xs text-zinc-500">
-                      {humanFileSize(o.bytes.byteLength)}
+                      {humanFileSize(o.blob.size)}
                     </div>
                   </div>
 
                   <button
                     type="button"
-                    onClick={() => downloadBytes(o.bytes, o.name, o.mime)}
+                    onClick={() => downloadBlob(o.blob, o.name)}
                     className="rounded-xl bg-zinc-100 px-4 py-3 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-60"
                     disabled={busy}
                   >
