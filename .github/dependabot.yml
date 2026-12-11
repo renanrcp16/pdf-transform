@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       next:
         patterns: [next, eslint-config-next]
@@ -11,7 +11,14 @@ updates:
         patterns: [react, react-dom]
       tailwind:
         patterns: [tailwindcss, "@tailwindcss/*"]
+      other-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      actions-minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
