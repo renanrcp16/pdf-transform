@@ -1,156 +1,67 @@
 # PDF Transform
 
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
+PDF Transform is a browser-based PDF utility. [Open the app](https://rcp16-pdf-transform.vercel.app/).
 
-A simple, fast, and fully client-side PDF utility app built with **Next.js v16**.
+| Operation | Behavior |
+| --- | --- |
+| Merge | Combine at least two PDFs in the selected file order. |
+| Remove pages | Remove the selected pages from one or more PDFs. Each PDF must retain a page. |
+| Split | Split one PDF into individual pages or comma-separated groups such as `1-3,4-6,10`. |
+| Extract | Copy the selected pages from one PDF in source order. |
+| Rotate | Add 90°, 180°, or 270° to selected pages in one or more PDFs. An empty selection rotates every page. |
+| Reorder | Rebuild one PDF from a complete page list such as `3,1,2`, with each page appearing exactly once. |
 
-This project allows you to:
-- **Merge PDFs**
-- **Remove specific pages**
-- **Split PDFs** (each page or by groups)
-- **Extract pages** into a new PDF
-- **Rotate pages** (90/180/270 degrees)
-- **Reorder pages** (advanced)
+Page numbers start at 1. Range selections accept `1,3,10-12` and normalize reversed ranges. Repeated pages in a selection designate the same page. Split groups may intentionally overlap. Every requested page must exist in each affected PDF. Results are available as individual PDFs or, when there are multiple results, as a ZIP. Colliding names receive numeric suffixes.
 
-Everything runs **directly in the browser** — no server, no uploads, no backend.
+## Privacy and document integrity
 
----
+A dedicated Web Worker runs `@pdfme/pdf-lib` and JSZip in the browser. Document bytes, filenames, metadata, and results stay local. The application uses no document uploads, telemetry, or persistent browser storage. Once the application and worker assets are loaded and cached, processing can continue without connectivity. Clearing the selection or changing an operation releases related results. The app terminates workers after completion or failure and revokes temporary download URLs after the browser starts the download. Browser garbage collection determines when JavaScript memory is reclaimed.
 
-## 🚀 Live App
+The app checks the PDF header and end marker and requires successful parsing. Encrypted PDFs, including PDFs protected by an owner password, are rejected. PDFs can retain metadata and active content such as actions or scripts. Copying pages can change or drop forms, annotations, bookmarks, links, attachments, tags, and other document structures. Edits can invalidate digital signatures. Use a dedicated tool for malware sanitization or secure redaction.
 
-You can use the app here:
+## Limits
 
-👉 **https://rcp16-pdf-transform.vercel.app/**
+Defaults in [`src/lib/pdf/limits.ts`](src/lib/pdf/limits.ts) apply per operation.
 
----
+| Resource | Limit |
+| --- | --- |
+| Input PDFs | 50 |
+| One input PDF | 50 MiB |
+| Combined input | 100 MiB |
+| Total input pages | 2,000 |
+| Expansion of one page selection | 4,000 pages, counting overlaps before deduplication |
+| Selection text | 24,000 characters |
+| Output PDFs | 250 |
+| Combined PDF output | 100 MiB |
+| ZIP download | 105 MiB, including ZIP overhead |
+| Worker execution | 120 seconds for each PDF or ZIP operation |
 
-## ✨ Features
+The app checks file sizes before reading, bounds selections before expansion, and checks output as each PDF is saved. The PDF library caps each decoded stream at 100 MiB. PDF parsing and serialization can temporarily use more memory than the encoded files. The worker timeout limits stalls, and the browser or device can still terminate a job under memory pressure.
 
-### ✅ Merge PDFs
-- Select multiple PDF files
-- Reorder files using **↑ / ↓**
-- Export a single merged PDF
+## Development and deployment
 
-### ✅ Remove Pages
-- Remove pages using a range input like:
-  - `1`
-  - `1,3,10`
-  - `2-5`
-  - `1,3,10-12`
-- Works with **one or many PDFs**
-- If multiple PDFs are processed, you can download everything as a **ZIP**
+Use Node.js 24 and the pnpm version in `package.json`.
 
-### ✅ Split PDF
-Split a single PDF into multiple PDFs:
+```sh
+pnpm install --frozen-lockfile
+pnpm dev
 
-- **Each page**: generates one output PDF per page
-- **By groups**: provide groups like `1-3,4-6,10` and each chunk becomes one output PDF
-
-> Note: Split is intentionally limited to **one input PDF** to keep behavior predictable.
-
-### ✅ Extract Pages (Keep)
-Create a new PDF containing only selected pages:
-
-- Input example: `1,3,10-12`
-- Output: one new PDF with only those pages
-
-> Note: Extract is intentionally limited to **one input PDF**.
-
-### ✅ Rotate Pages
-Rotate pages by **90° / 180° / 270°**:
-
-- Optionally select specific pages (e.g. `1,3,10-12`)
-- Leave the field empty to rotate **all pages**
-- Works with **one or many PDFs**
-
-### ✅ Reorder Pages (Advanced)
-Rebuild a PDF with a custom page order:
-
-- Provide a full order list like: `3,1,2,4`
-- Must contain **exactly one number per page**, with **no duplicates**
-
-> Note: Reorder is intentionally limited to **one input PDF**.
-
----
-
-## 🧠 How It Works
-
-This app uses:
-- `pdf-lib` for PDF manipulation (merge / copy pages / rebuild files)
-- `JSZip` to generate ZIP downloads when multiple outputs are produced
-
-All PDF operations happen in-memory, using `Uint8Array` and `ArrayBuffer`.
-
----
-
-## 🧩 Tech Stack
-
-- **Next.js v16** (App Router)
-- **React 19**
-- **TypeScript**
-- **Tailwind CSS v4**
-- **pdf-lib**
-- **JSZip**
-
----
-
-## 📦 Installation
-
-Install dependencies:
-
-```bash
-npm install
+pnpm lint
+pnpm build
+pnpm typecheck
+pnpm exec playwright install chromium
+pnpm test
+pnpm audit
 ```
 
-Run the development server:
+`pnpm build` exports the Next.js site to `out/`. `pnpm start` previews those static files locally at `http://127.0.0.1:4173` and applies the deployment headers. Production serves the contents of `out/` as static assets over HTTPS, with Node.js used only at build time.
 
-```bash
-npm run dev
-```
+Vercel uses the Other framework preset, exports `out/`, and applies the headers in [`vercel.json`](vercel.json). Enable Corepack on Vercel with `ENABLE_EXPERIMENTAL_COREPACK=1` to use the pinned pnpm version. Disable the Vercel Toolbar on environments that inject it. Other static hosts must apply equivalent headers, serve the built-in `404.html` for missing paths, and preserve caching for `/_next/static/`. Set `NEXT_PUBLIC_SITE_URL` to the production origin for canonical and social metadata.
 
-Build for production:
+The CSP permits same-origin scripts and workers, blocks outbound application connections, and denies framing, plugins, form submissions, and base URI overrides. The export script moves Next.js inline bootstrap code to same-origin assets with content-derived names and SHA-256 integrity attributes. The CSP authorizes the built-in 404 styles by exact SHA-256 hashes, which the build verifies. The host also applies HSTS, MIME sniffing protection, a no-referrer policy, and a restricted Permissions Policy.
 
-```bash
-npm run build
-npm start
-```
+CI checks installation, lint, types, the export, regression tests, and the dependency audit. Dependabot monitors pnpm dependencies and GitHub Actions. ESLint 9 remains at its latest compatible patch because the current Next.js presets include plugins whose peer ranges end at ESLint 9. Run tests with `PDF_TRANSFORM_BASELINE_URL` pointing at the original production build to enable desktop and mobile screenshot comparison. The encrypted fixture is a synthetic one-page PDF produced with qpdf and AES-256.
 
----
+## License
 
-## 🛡️ Notes & Limitations
-
-- This is a **client-side** tool. Large PDFs can consume a lot of memory.
-- Performance depends on your device and PDF size.
-- The app validates:
-  - file type (PDF only)
-  - max file count
-  - max size per file
-
----
-
-## 🧪 Page Range Syntax (Remove / Extract / Rotate)
-
-Page inputs accept:
-
-| Input Example | Meaning |
-|--------------|---------|
-| `1` | page 1 |
-| `1,3,5` | pages 1, 3 and 5 |
-| `10-15` | pages 10 to 15 |
-| `1,3,10-12` | mix of single pages + ranges |
-
-> Pages are **1-based**, exactly how users see them in PDF readers.
-
----
-
-## 🔒 Privacy
-
-This app does **not** upload your PDFs anywhere.
-
-All processing happens locally in your browser.
-
----
-
-## 📄 License
-
-MIT License © 2026 renanrcp16
+MIT
