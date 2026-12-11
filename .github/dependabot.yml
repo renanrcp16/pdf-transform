@@ -7,11 +7,18 @@ updates:
     groups:
       next:
         patterns: [next, eslint-config-next]
+        update-types: [minor, patch]
       react:
         patterns: [react, react-dom]
+        update-types: [minor, patch]
       tailwind:
         patterns: [tailwindcss, "@tailwindcss/*"]
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      ci-actions:
+        patterns: [actions/checkout, actions/setup-node, pnpm/action-setup]
+        update-types: [minor, patch]
